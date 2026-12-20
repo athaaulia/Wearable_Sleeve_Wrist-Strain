@@ -1,0 +1,530 @@
+#include <Wire.h>
+#include <math.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#include "esp_sleep.h"
+
+#define DEBUG 0 // 1 hanya saat Serial Monitor terbuka. Pakai baterai/USB tanpa monitor: 0
+#if DEBUG
+  #define LOG(...) do { if (Serial) Serial.printf(__VA_ARGS__); } while (0)
+#else
+  #define LOG(...)
+#endif
+
+// ===== TUNING (uji bertahap) =====
+// 0 = tanpa koreksi yaw (tes 1) | 1 = hanya hinge (tes 2) | 2 = hinge + akselerasi sendi (tes 3)
+#define YAW_MODE 0
+constexpr float KP_ACC    = 0.5f;                // gain koreksi tilt (gyro lebih dominan)
+constexpr float KP_BOOT   = 3.0f;                // gain besar sesaat setelah boot/kalibrasi agar cepat konvergen
+constexpr uint16_t SETTLE_TICKS = 300;           // 3 dtk @100Hz memakai KP_BOOT, lalu turun ke KP_ACC
+constexpr float G_MIN_SQ  = 7.5f * 7.5f;         // gate gravitasi: |a| 7.5..12.5 m/s^2
+constexpr float G_MAX_SQ  = 12.5f * 12.5f;
+constexpr float GFAST_SQ  = 2.0f * 2.0f;         // |gyro| > 2 rad/s (~115 dps): akselerometer DIABAIKAN
+constexpr float GSTILL_SQ = 0.0100f;             // |gyro| < 0.1 rad/s (~5.7 dps) dianggap diam
+constexpr float BIAS_K    = 0.002f;              // laju adaptasi bias saat diam (tau ~5 dtk @100Hz)
+constexpr float YAW_MAX   = 0.0003f;             // rad/tick @100Hz  (~1.7 derajat/dtk)
+
+constexpr uint8_t ADDR[2] = { 0x68, 0x69 }; // [0]=Lengan, [1]=Tangan
+constexpr float   A_SC    = 9.80665f / 16384.0f;   // +-2 g
+constexpr float   G_SC    = (PI / 180.0f) / 16.4f; // +-2000 dps
+constexpr float   R2D     = 180.0f / PI;
+
+struct Vec3 { float x, y, z; };
+struct Quat { float w, x, y, z; };
+struct IMU  { Vec3 a, g, pg, alp, bias; Quat q; bool ok; };
+
+// Struktur akumulasi offline di RTC Memory (satuan tick 0.03 dtk / 33.3 Hz)
+struct StressRTC {
+  uint32_t tSafe, tWarn, tHigh;
+  uint16_t events;
+  uint8_t  zone;
+  bool     inHigh;
+  float    pts, pF, pD, pT;
+};
+
+// Paket BLE Biner 7 Byte untuk Sudut Real-Time (33.3 Hz)
+struct __attribute__((packed)) AnglePkt {
+  uint8_t magic;            // 0xFD
+  int16_t fl10, dv10, tw10; // Sudut x 10
+};
+
+// Paket BLE Biner 18 Byte untuk Rekap Stress (~0.5 Hz / tiap 2 dtk)
+struct __attribute__((packed)) StatPkt {
+  uint8_t  magic, zone;     // 0xFE
+  uint16_t sSafe, sWarn, sHigh, events, score10;
+  int16_t  pF10, pD10, pT10;
+};
+
+// Jarak IMU ke pusat sendi pergelangan [m] (hanya dipakai YAW_MODE 2)
+constexpr Vec3 R_VEC[2] = { {-0.08f, 0, 0.015f}, {0.04f, 0, 0.010f} };
+
+RTC_DATA_ATTR bool      rtcCal     = false;
+RTC_DATA_ATTR Vec3      rtcBias[2] = {};
+RTC_DATA_ATTR Quat      rtcTare    = {1, 0, 0, 0};
+RTC_DATA_ATTR StressRTC rtcStat    = {};
+
+IMU imu[2];
+Quat qTare = {1, 0, 0, 0};
+BLECharacteristic *pData = nullptr;
+bool bleOn = false;
+volatile uint8_t cmdFlag = 0;
+volatile bool statPending = false;
+uint32_t lastUs = 0;
+uint16_t foldTicks = 0;
+uint16_t settleTicks = 0; // hitung tick sejak kalibrasi selesai (untuk gain awal)
+uint8_t  bleTick = 0, statDiv = 0, logDiv = 0;
+uint32_t i2cErr = 0; // jumlah gagal baca I2C (diagnosis)
+float dbgC2 = 0;     // dot(y_lengan, z_tangan) di dunia; harus ~0 jika sendi = universal joint
+float gPeak = 0;     // puncak kecepatan gyro IMU tangan [dps] antar log (diagnosis)
+
+// ===================== MATEMATIKA VEKTOR & KUATERNION =====================
+inline Vec3 vCross(Vec3 a, Vec3 b) { return {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x}; }
+inline float vDot(Vec3 a, Vec3 b)  { return a.x*b.x + a.y*b.y + a.z*b.z; }
+inline Quat qConj(Quat q)          { return {q.w, -q.x, -q.y, -q.z}; }
+
+inline Quat qNorm(Quat q) {
+  float s = q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z;
+  if (s < 1e-12f) return {1, 0, 0, 0};
+  float k = 1.0f / sqrtf(s);
+  return {q.w*k, q.x*k, q.y*k, q.z*k};
+}
+inline Quat qMul(Quat a, Quat b) {
+  return { a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z, a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y,
+           a.w*b.y - a.x*b.z + a.y*b.w + a.z*b.x, a.w*b.z + a.x*b.y - a.y*b.x + a.z*b.w };
+}
+inline Vec3 qRot(Quat q, Vec3 v) {
+  Vec3 t = vCross({q.x, q.y, q.z}, v);
+  t = {t.x + t.x, t.y + t.y, t.z + t.z};
+  Vec3 c = vCross({q.x, q.y, q.z}, t);
+  return {v.x + q.w*t.x + c.x, v.y + q.w*t.y + c.y, v.z + q.w*t.z + c.z};
+}
+inline float cosAng(Vec3 a, Vec3 b) {
+  float d = sqrtf(vDot(a, a) * vDot(b, b));
+  return d > 1e-6f ? vDot(a, b) / d : 1.0f;
+}
+inline Quat qFromG(Vec3 a) {
+  float s = vDot(a, a);
+  if (s < 1e-6f) return {1, 0, 0, 0};
+  float k = 1.0f / sqrtf(s), az = a.z * k;
+  return az < -0.9995f ? Quat{0, 1, 0, 0} : qNorm({1.0f + az, a.y * k, -a.x * k, 0});
+}
+
+// ===================== I2C, BMI160 & DEEP SLEEP =====================
+inline int16_t i16(const uint8_t* b) { return (int16_t)((b[1] << 8) | b[0]); }
+
+void i2cWrite(uint8_t a, uint8_t r, uint8_t v) {
+  Wire.beginTransmission(a); Wire.write(r); Wire.write(v); Wire.endTransmission();
+}
+bool i2cRead(uint8_t a, uint8_t r, uint8_t* b, uint8_t n) {
+  Wire.beginTransmission(a); Wire.write(r);
+  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(a, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) b[i] = Wire.read();
+  return true;
+}
+
+void sleepNow() {
+  #if DEBUG
+    if (Serial) Serial.flush();
+  #endif
+  for (uint8_t i = 0; i < 2; i++) rtcBias[i] = imu[i].bias; // simpan bias terbaru
+  for (uint8_t a : ADDR) { i2cWrite(a, 0x7E, 0x14); delay(2); i2cWrite(a, 0x7E, 0x10); }
+  delay(5);
+  esp_sleep_enable_timer_wakeup(3000000ULL);
+  esp_deep_sleep_start();
+}
+
+void quickWakeCheck() {
+  for (uint8_t a : ADDR) i2cWrite(a, 0x7E, 0x11);
+  delay(10);
+  uint8_t b0[6], b1[6], s0 = 0, s1 = 0;
+  i2cRead(ADDR[0], 0x12, b0, 6);
+  i2cRead(ADDR[1], 0x12, b1, 6);
+  for (uint8_t t = 0; t < 16; t++) {
+    delay(5);
+    i2cRead(ADDR[0], 0x1B, &s0, 1);
+    i2cRead(ADDR[1], 0x1B, &s1, 1);
+    if ((s0 & 0x80) && (s1 & 0x80)) break;
+  }
+  if (i2cRead(ADDR[0], 0x12, b0, 6) && i2cRead(ADDR[1], 0x12, b1, 6)) {
+    Vec3 a0 = {(float)i16(b0), (float)i16(b0+2), (float)i16(b0+4)};
+    Vec3 a1 = {(float)i16(b1), (float)i16(b1+2), (float)i16(b1+4)};
+    if (rtcCal) a1 = qRot(qConj(rtcTare), a1);
+    if (cosAng(a0, a1) < 0.643f) sleepNow();
+  }
+}
+
+// Pembacaan gagal -> ok=false (IMU itu dilewati di filter, bukan memakai gyro lama)
+bool readIMU(uint8_t i, float invDt) {
+  uint8_t b[12];
+  auto& s = imu[i];
+  if (!i2cRead(ADDR[i], 0x0C, b, 12)) { s.ok = false; i2cErr++; return false; }
+  s.ok = true;
+  s.g = {i16(b)*G_SC - s.bias.x, i16(b+2)*G_SC - s.bias.y, i16(b+4)*G_SC - s.bias.z};
+  s.a = {i16(b+6)*A_SC, i16(b+8)*A_SC, i16(b+10)*A_SC};
+  if (invDt > 0) {
+    s.alp = { 0.12f*(s.g.x - s.pg.x)*invDt + 0.88f*s.alp.x,
+              0.12f*(s.g.y - s.pg.y)*invDt + 0.88f*s.alp.y,
+              0.12f*(s.g.z - s.pg.z)*invDt + 0.88f*s.alp.z };
+  }
+  s.pg = s.g;
+  return true;
+}
+
+// ===================== FILTER MAHONY (100 Hz) + KOREKSI YAW OPSIONAL =====================
+void updateFilter(float halfDt) {
+  // Gain koreksi tilt: besar sesaat setelah boot/kalibrasi (konvergen cepat), lalu normal
+  const float kp = (settleTicks < SETTLE_TICKS) ? KP_BOOT : KP_ACC;
+
+  // 1) Mahony: gyro = sumber utama. Akselerometer HANYA koreksi saat ~1g DAN gyro lambat.
+  for (uint8_t i = 0; i < 2; i++) {
+    auto& s = imu[i];
+    if (!s.ok) continue; // data tidak valid tick ini: jangan integrasi
+    Vec3 g = s.g;
+    float aSq = vDot(s.a, s.a);
+    float gSq = vDot(s.g, s.g);
+    bool grav = (aSq > G_MIN_SQ && aSq < G_MAX_SQ);
+
+    // Adaptasi bias gyro saat sensor diam (mencegah drift/putaran sendiri)
+    if (grav && gSq < GSTILL_SQ) {
+      s.bias.x += BIAS_K * s.g.x; s.bias.y += BIAS_K * s.g.y; s.bias.z += BIAS_K * s.g.z;
+    }
+
+    if (grav && gSq < GFAST_SQ) {
+      float k = 1.0f / sqrtf(aSq);
+      Quat& q = s.q;
+      Vec3 e = vCross({s.a.x*k, s.a.y*k, s.a.z*k},
+                      {2*(q.x*q.z - q.w*q.y), 2*(q.w*q.x + q.y*q.z), 1 - 2*(q.x*q.x + q.y*q.y)});
+      g = {g.x + kp*e.x, g.y + kp*e.y, g.z + kp*e.z};
+    }
+    Quat& q = s.q;
+    q = qNorm({ q.w + (-q.x*g.x - q.y*g.y - q.z*g.z)*halfDt,
+                q.x + ( q.w*g.x + q.y*g.z - q.z*g.y)*halfDt,
+                q.y + ( q.w*g.y - q.x*g.z + q.z*g.x)*halfDt,
+                q.z + ( q.w*g.z + q.x*g.y - q.y*g.x)*halfDt });
+  }
+
+  float dPsi = 0;
+  const Quat &q0 = imu[0].q, &q1 = imu[1].q;
+
+  // 2) Diagnosis hinge: y sumbu IMU lengan & z sumbu IMU tangan (di frame dunia)
+  Vec3 y0 = {2*(q0.x*q0.y - q0.w*q0.z), 1 - 2*(q0.x*q0.x + q0.z*q0.z), 2*(q0.y*q0.z + q0.w*q0.x)};
+  Vec3 z1 = {2*(q1.x*q1.z + q1.w*q1.y), 2*(q1.y*q1.z - q1.w*q1.x),     1 - 2*(q1.x*q1.x + q1.y*q1.y)};
+  float c2 = vDot(y0, z1);
+  dbgC2 = c2;
+
+#if YAW_MODE >= 1
+  if (fabsf(c2) < 0.35f)
+    dPsi -= 0.002f * c2 * (z1.x*y0.y - z1.y*y0.x);
+#endif
+
+#if YAW_MODE >= 2
+  Vec3 aj[2];
+  for (uint8_t i = 0; i < 2; i++) {
+    Vec3 c1 = vCross(imu[i].g, vCross(imu[i].g, R_VEC[i]));
+    Vec3 cc = vCross(imu[i].alp, R_VEC[i]);
+    aj[i] = qRot(imu[i].q, {imu[i].a.x - c1.x - cc.x, imu[i].a.y - c1.y - cc.y, imu[i].a.z - c1.z - cc.z});
+  }
+  if (aj[0].x*aj[0].x + aj[0].y*aj[0].y > 2.25f && aj[1].x*aj[1].x + aj[1].y*aj[1].y > 2.25f)
+    dPsi += 0.003f * atan2f(aj[1].x*aj[0].y - aj[1].y*aj[0].x, aj[1].x*aj[0].x + aj[1].y*aj[0].y);
+#endif
+
+  dPsi = constrain(dPsi, -YAW_MAX, YAW_MAX);
+  if (fabsf(dPsi) > 1e-7f) {
+    float c = cosf(0.5f*dPsi), s = sinf(0.5f*dPsi);
+    imu[1].q = qNorm({c*q1.w - s*q1.z, c*q1.x - s*q1.y, c*q1.y + s*q1.x, c*q1.z + s*q1.w});
+  }
+}
+
+// ===================== AKUMULASI STRESS OFFLINE (33.3 Hz / 30 ms) =====================
+void updateStress(float fl, float dv, float tw) {
+  float af = fabsf(fl), ad = fabsf(dv), at = fabsf(tw);
+
+  if (af > fabsf(rtcStat.pF)) rtcStat.pF = fl;
+  if (ad > fabsf(rtcStat.pD)) rtcStat.pD = dv;
+  if (at > fabsf(rtcStat.pT)) rtcStat.pT = tw;
+
+  if (af >= 35.0f || ad >= 20.0f || at >= 20.0f) {
+    rtcStat.zone = 2;
+    rtcStat.tHigh++;
+    float sev = fmaxf(fmaxf((af - 35.0f) / 35.0f, (ad - 20.0f) / 20.0f), (at - 20.0f) / 20.0f);
+    sev = constrain(sev, 0.0f, 2.0f);
+    rtcStat.pts += 0.03f * (1.0f + sev);
+    if (!rtcStat.inHigh) {
+      rtcStat.inHigh = true;
+      if (rtcStat.events < 65535) rtcStat.events++;
+    }
+  } else {
+    if (af < 28.0f && ad < 15.0f && at < 15.0f) rtcStat.inHigh = false;
+    if (af >= 15.0f || ad >= 10.0f || at >= 10.0f) {
+      rtcStat.zone = 1;
+      rtcStat.tWarn++;
+      rtcStat.pts += 0.0075f;
+    } else {
+      rtcStat.zone = 0;
+      rtcStat.tSafe++;
+    }
+  }
+}
+
+void sendAnglePacket(float fl, float dv, float tw) {
+  AnglePkt p;
+  p.magic = 0xFD;
+  p.fl10  = (int16_t)constrain(fl * 10.0f, -1800.0f, 1800.0f);
+  p.dv10  = (int16_t)constrain(dv * 10.0f, -1800.0f, 1800.0f);
+  p.tw10  = (int16_t)constrain(tw * 10.0f, -1800.0f, 1800.0f);
+  pData->setValue((uint8_t*)&p, sizeof(p));
+  pData->notify();
+}
+
+void sendStatPacket() {
+  StatPkt p;
+  p.magic   = 0xFE;
+  p.zone    = rtcStat.zone;
+  p.sSafe   = (uint16_t)min(65535UL, (unsigned long)((rtcStat.tSafe * 3UL) / 100UL));
+  p.sWarn   = (uint16_t)min(65535UL, (unsigned long)((rtcStat.tWarn * 3UL) / 100UL));
+  p.sHigh   = (uint16_t)min(65535UL, (unsigned long)((rtcStat.tHigh * 3UL) / 100UL));
+  p.events  = rtcStat.events;
+  p.score10 = (uint16_t)constrain(rtcStat.pts * (10.0f / 3.0f), 0.0f, 1000.0f);
+  p.pF10    = (int16_t)constrain(rtcStat.pF * 10.0f, -1800.0f, 1800.0f);
+  p.pD10    = (int16_t)constrain(rtcStat.pD * 10.0f, -1800.0f, 1800.0f);
+  p.pT10    = (int16_t)constrain(rtcStat.pT * 10.0f, -1800.0f, 1800.0f);
+  pData->setValue((uint8_t*)&p, sizeof(p));
+  pData->notify();
+}
+
+// ===================== KALIBRASI & BLE =====================
+void setTare() { rtcTare = qTare = qConj(qMul(qConj(imu[0].q), imu[1].q)); }
+
+// Tunggu sleeve BENAR-BENAR diam: butuh 50 sampel beruntun (~0.5 dtk) dengan
+// gyro pelan DAN akselerometer stabil. Mengembalikan false bila timeout.
+bool waitStill(uint32_t maxMs) {
+  uint32_t t0 = millis();
+  uint8_t cnt = 0;
+  bool first = true;
+  Vec3 pa[2] = {};
+  while (millis() - t0 < maxMs) {
+    bool calm = true;
+    for (uint8_t i = 0; i < 2; i++) {
+      if (!readIMU(i, 0)) { calm = false; continue; }
+      if (vDot(imu[i].g, imu[i].g) > 0.04f) calm = false;          // |gyro| > ~11 dps
+      Vec3 d = {imu[i].a.x - pa[i].x, imu[i].a.y - pa[i].y, imu[i].a.z - pa[i].z};
+      if (!first && vDot(d, d) > 0.25f) calm = false;              // akselerometer berubah > 0.5 m/s^2
+      pa[i] = imu[i].a;
+    }
+    first = false;
+    cnt = calm ? (uint8_t)(cnt + 1) : 0;
+    if (cnt >= 50) return true;
+    delay(10);
+  }
+  return false;
+}
+
+void calibrate(bool full) {
+  Vec3 sg[2] = {}, sa[2] = {};
+  for (uint8_t i = 0; i < 2; i++) imu[i].bias = full ? Vec3{} : rtcBias[i];
+
+  // Boot dingin: beri waktu sampai 10 dtk agar sleeve sempat diletakkan diam
+  bool still = waitStill(full ? 10000 : 3000);
+  (void)still;
+  LOG("[CAL] still=%d\n", still);
+
+  const int n = full ? 150 : 15;
+  for (int k = 0; k < n; k++) {
+    for (uint8_t i = 0; i < 2; i++) {
+      readIMU(i, 0);
+      if (full) { sg[i].x += imu[i].g.x; sg[i].y += imu[i].g.y; sg[i].z += imu[i].g.z; }
+      sa[i].x += imu[i].a.x; sa[i].y += imu[i].a.y; sa[i].z += imu[i].a.z;
+    }
+    delay(10);
+  }
+  for (uint8_t i = 0; i < 2; i++) {
+    if (full) {
+      Vec3 b = {sg[i].x/n, sg[i].y/n, sg[i].z/n};
+      // Bias > ~8.6 dps tidak masuk akal: berarti sensor bergerak saat kalibrasi -> buang
+      bool plausible = vDot(b, b) < 0.0225f;
+      imu[i].bias = rtcBias[i] = plausible ? b : Vec3{};
+    }
+    imu[i].q   = qFromG(sa[i]);
+    imu[i].alp = {};
+    imu[i].pg  = {};
+    imu[i].ok  = true;
+  }
+  if (full) { rtcCal = true; setTare(); } else qTare = rtcTare;
+  settleTicks = 0;      // mulai fase konvergensi cepat
+  lastUs = micros();
+}
+
+struct SrvCB : BLEServerCallbacks {
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  // Stack Bluedroid: minta interval koneksi 15-30 ms, latency 0, timeout 4 dtk.
+  void onConnect(BLEServer* s, esp_ble_gatts_cb_param_t* p) override {
+    bleOn = true;
+    statPending = true;
+    s->updateConnParams(p->connect.remote_bda, 12, 24, 0, 400);
+    LOG("[BLE] ON\n");
+  }
+#else
+  // Stack NimBLE (core Arduino-ESP32 terbaru): signature berbeda, cukup versi sederhana
+  void onConnect(BLEServer*) override {
+    bleOn = true;
+    statPending = true;
+    LOG("[BLE] ON\n");
+  }
+#endif
+  void onDisconnect(BLEServer*) override {
+    bleOn = false;
+    LOG("[BLE] OFF\n");
+    BLEDevice::startAdvertising();
+  }
+};
+struct CmdCB : BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    if (c->getLength() >= 3) {
+      uint8_t ch = c->getData()[0];
+      cmdFlag = (ch == 'T') ? 1 : (ch == 'C' ? 2 : (ch == 'R' ? 3 : 0));
+    }
+  }
+};
+
+void initBLE() {
+  BLEDevice::init("WristMonitor_C3");
+  BLEDevice::setPower(ESP_PWR_LVL_N0);
+  auto* srv = BLEDevice::createServer();
+  srv->setCallbacks(new SrvCB());
+  auto* svc = srv->createService("4fafc201-1fb5-459e-8fcc-c5c9c331914b");
+  pData = svc->createCharacteristic("beb5483e-36e1-4688-b7f5-ea07361b26a8",
+            BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  pData->addDescriptor(new BLE2902());
+  svc->createCharacteristic("beb5483e-36e1-4688-b7f5-ea07361b26a9",
+       BLECharacteristic::PROPERTY_WRITE)->setCallbacks(new CmdCB());
+  svc->start();
+  auto* adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID("4fafc201-1fb5-459e-8fcc-c5c9c331914b");
+  adv->setMinInterval(320); adv->setMaxInterval(640);
+  BLEDevice::startAdvertising();
+}
+
+// ===================== SETUP & LOOP =====================
+void setup() {
+  setCpuFrequencyMhz(160);
+  Wire.begin(8, 9);
+  Wire.setClock(400000);
+  Wire.setTimeOut(5); // jangan macet 50 ms (default) tiap gagal baca I2C
+  delay(5);
+
+  bool fromSleep = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER);
+  if (fromSleep) quickWakeCheck();
+
+  #if DEBUG
+    Serial.begin(115200);
+    #if ARDUINO_USB_CDC_ON_BOOT
+      Serial.setTxTimeoutMs(0); // jangan menunggu bila tidak ada yang membaca port
+    #endif
+    delay(fromSleep ? 150 : 600);
+  #endif
+
+  for (uint8_t a : ADDR) {
+    // Setelah USB dicabut-pasang, sensor ikut mati lalu hidup: beri waktu power-up (retry)
+    uint8_t id = 0;
+    bool ok = false;
+    for (uint8_t t = 0; t < 10 && !ok; t++) {
+      ok = i2cRead(a, 0x00, &id, 1) && id == 0xD1;
+      if (!ok) delay(20);
+    }
+    if (!ok) { LOG("ERR I2C 0x%02X\n", a); delay(1000); ESP.restart(); }
+    if (!fromSleep) i2cWrite(a, 0x7E, 0xB6);
+  }
+  if (!fromSleep) delay(100);
+  // ODR Accel & Gyro = 100 Hz (0x28), range eksplisit: accel +-2g (0x03), gyro +-2000 dps (0x00)
+  for (uint8_t a : ADDR) {
+    i2cWrite(a, 0x40, 0x28); delay(1);
+    i2cWrite(a, 0x42, 0x28); delay(1);
+    i2cWrite(a, 0x41, 0x03); delay(1);
+    i2cWrite(a, 0x43, 0x00); delay(1);
+    i2cWrite(a, 0x7E, 0x11);
+  }
+  delay(10);
+  for (uint8_t a : ADDR) i2cWrite(a, 0x7E, 0x15);
+  delay(100);
+
+  calibrate(!(fromSleep && rtcCal));
+  initBLE();
+  lastUs = micros(); // BLE init memakan waktu: jangan hitung sebagai dt pertama
+  LOG("Siap v3.9 (100Hz/33Hz) YAW_MODE=%d Wake:%d\n", YAW_MODE, fromSleep);
+}
+
+void loop() {
+  if (cmdFlag) {
+    uint8_t c = cmdFlag; cmdFlag = 0;
+    if (c == 1) { setTare(); LOG("[TARE]\n"); }
+    else if (c == 2) {
+      if (bleOn) { pData->setValue("CAL_START"); pData->notify(); }
+      calibrate(true);
+      rtcStat = {};
+      statPending = true;
+      if (bleOn) { pData->setValue("CAL_DONE");  pData->notify(); }
+      LOG("[CAL DONE + STAT RESET]\n");
+    } else if (c == 3) {
+      rtcStat = {};
+      statPending = true;
+      LOG("[STAT RESET]\n");
+    }
+    return;
+  }
+
+  // Loop 100 Hz (10.000 us)
+  uint32_t now = micros(), el = now - lastUs;
+  if (el < 10000) {
+    delay((10000 - el) > 1500 ? (10000 - el) / 1000 : 1);
+    return;
+  }
+  lastUs = now;
+
+  float dt = el * 1e-6f;
+  if (dt > 0.05f) dt = 0.05f; // cegah lompatan integrasi; 0.05 agar tersendat singkat tidak membuat sudut ketinggalan
+  readIMU(0, 1.0f / dt); readIMU(1, 1.0f / dt);
+
+  // Diagnosis: puncak kecepatan sudut IMU tangan [dps]
+  float gd = sqrtf(vDot(imu[1].g, imu[1].g)) * R2D;
+  if (gd > gPeak) gPeak = gd;
+
+  updateFilter(0.5f * dt);
+  if (settleTicks < SETTLE_TICKS) settleTicks++;
+
+  float cosF = cosAng(imu[0].a, qRot(qConj(qTare), imu[1].a));
+  if (cosF < -0.342f) {
+    if (++foldTicks >= 500) { // 5 detik pada 100 Hz
+      LOG("[SLEEP]\n");
+      if (bleOn) { sendStatPacket(); delay(25); pData->setValue("SLEEP"); pData->notify(); delay(40); }
+      BLEDevice::getAdvertising()->stop();
+      sleepNow();
+    }
+  } else foldTicks = 0;
+
+  // Ekstraksi sudut, stress & BLE tiap 30 ms (33.3 Hz)
+  if (++bleTick >= 3) {
+    bleTick = 0;
+    Quat q = qNorm(qMul(qTare, qMul(qConj(imu[0].q), imu[1].q)));
+    float fl = atan2f(2*(q.w*q.y - q.x*q.z), 1 - 2*(q.y*q.y + q.z*q.z)) * R2D;
+    float dv = asinf(constrain(2*(q.x*q.y + q.w*q.z), -1.0f, 1.0f)) * R2D;
+    float tw = atan2f(2*(q.w*q.x - q.y*q.z), 1 - 2*(q.x*q.x + q.z*q.z)) * R2D;
+
+    if (foldTicks == 0) updateStress(fl, dv, tw);
+
+    if (bleOn) {
+      sendAnglePacket(fl, dv, tw);
+      if (++statDiv >= 67) { statDiv = 0; statPending = true; }
+    }
+    if (++logDiv >= 17) { // Log Serial ~2 Hz
+      logDiv = 0;
+      LOG("F:%5.1f D:%5.1f T:%5.1f C:%5.2f C2:%5.2f Gpk:%4.0f E:%lu B:%.3f,%.3f\n",
+          fl, dv, tw, cosF, dbgC2, gPeak, (unsigned long)i2cErr,
+          imu[1].bias.x * R2D, imu[0].bias.x * R2D);
+      gPeak = 0;
+    }
+  } else if (statPending && bleOn) {
+    statPending = false;
+    sendStatPacket();
+  }
+}
