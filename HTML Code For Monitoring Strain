@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WristSleeve — Dashboard</title>
+<style>
+:root{
+  --bg:#0e2b24; --card:#143a31; --deep:#0a211b; --line:#24584a;
+  --ink:#f1ead7; --mute:#8fb0a2;
+  --safe:#9be37a; --warn:#f2c14e; --high:#ff6b57; --pink:#ff9fb0;
+  --disp:Bahnschrift,'Barlow Condensed','Arial Narrow',system-ui,sans-serif;
+  --body:system-ui,-apple-system,'Segoe UI',sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--body);padding:18px 14px 48px;display:flex;justify-content:center}
+.wrap{width:100%;max-width:880px;display:flex;flex-direction:column;gap:14px}
+h2{font:700 1.1rem/1 var(--disp);margin:0}
+.mute{color:var(--mute)}
+
+header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.brand{font:800 1.8rem/1 var(--disp)}
+.brand i{font-style:normal;color:var(--warn)}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;background:var(--card);border:1px solid var(--line);font-size:.82rem;font-weight:600}
+.pill i{width:9px;height:9px;border-radius:50%;background:#6d8a7e}
+.pill.connected i{background:var(--safe)} .pill.calibrating i{background:var(--warn)}
+.pill.sleeping i{background:var(--pink)} .pill.error i{background:var(--high)}
+
+.tools{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px}
+button{font:600 .85rem var(--body);color:var(--ink);background:transparent;border:1.5px solid var(--line);border-radius:999px;padding:8px 16px;cursor:pointer;white-space:nowrap}
+button:hover:not(:disabled){border-color:var(--mute)}
+button:disabled{opacity:.35;cursor:not-allowed}
+button:focus-visible{outline:2px solid var(--warn);outline-offset:2px}
+button.main{background:var(--warn);color:#2a2100;border-color:var(--warn)}
+button.main.off{background:var(--card);color:var(--ink);border-color:var(--line)}
+button.rec{background:var(--high);border-color:var(--high);color:#2b0a05}
+.sm{padding:4px 12px;font-size:.78rem}
+
+.rings{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
+.card{background:var(--card);border-radius:22px;padding:16px}
+.rc{text-align:center;position:relative}
+.rc svg{width:100%;max-width:170px;display:block;margin:0 auto}
+.trk{fill:none;stroke:var(--deep);stroke-width:13}
+.arc{fill:none;stroke-width:13;stroke-linecap:round;stroke-dasharray:377;stroke-dashoffset:377}
+.rv{position:absolute;left:0;right:0;top:50px;pointer-events:none}
+.rv b{display:block;font:800 2.6rem/1 var(--disp)}
+.rv small{color:var(--mute);font-size:.78rem}
+.rc p{margin:6px 0 0;font:700 1.05rem var(--disp)}
+.rc span{font-size:.78rem;color:var(--mute)}
+.reps{display:flex;flex-direction:column;justify-content:center;text-align:center}
+.reps b{font:800 4.2rem/1 var(--disp)}
+
+.panel-h{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.ax{margin-bottom:16px}
+.ax:last-child{margin-bottom:0}
+.axh{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px;font-weight:500}
+.axh b{font:800 1.9rem/1 var(--disp);font-variant-numeric:tabular-nums}
+.bi{position:relative;height:14px;background:var(--deep);border-radius:7px;overflow:hidden}
+.bi::after{content:"";position:absolute;left:50%;top:0;bottom:0;width:2px;background:var(--mute);opacity:.6}
+.fill{position:absolute;top:0;height:100%}
+.tk{position:absolute;top:0;bottom:0;width:2px;background:var(--high);opacity:.7}
+.axs{font-size:.78rem;color:var(--mute);margin-top:4px}
+
+.zr{display:grid;grid-template-columns:110px 1fr 64px 44px;align-items:center;gap:10px;margin-bottom:10px;font-size:.9rem}
+.zr:last-child{margin-bottom:0}
+.zb{height:12px;background:var(--deep);border-radius:6px;overflow:hidden}
+.zb i{display:block;height:100%}
+.zr b{font:700 1.1rem var(--disp);text-align:right}
+.meta{margin-top:12px;font-size:.78rem;color:var(--mute);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px}
+
+canvas{width:100%;display:block;background:var(--deep);border-radius:14px}
+#angleChart{height:220px}
+#wrist3d{height:280px;cursor:grab;touch-action:none}
+.legend{display:flex;gap:14px;font-size:.8rem;color:var(--mute);align-items:center;flex-wrap:wrap}
+.legend i{display:inline-block;width:14px;height:4px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.rec-bar{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:.84rem;color:var(--mute);padding:4px 6px}
+.rec-active{color:var(--high);font-weight:600}
+
+@media(max-width:640px){
+  .rings{grid-template-columns:1fr 1fr}
+  .reps{grid-column:1/3;flex-direction:row;gap:16px;align-items:center;justify-content:center}
+  .zr{grid-template-columns:90px 1fr 58px 40px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">WRIST<i>SLEEVE</i></div>
+    <div id="status" class="pill"><i></i><span id="statusText">Belum terhubung</span></div>
+  </header>
+
+  <div class="tools">
+    <button id="btnConnect" class="main">Hubungkan sleeve</button>
+    <button id="btnTare" disabled>Set nol</button>
+    <button id="btnCal" disabled>Kalibrasi 2 dtk</button>
+    <button id="btnResetStat">Reset beban</button>
+    <button id="btnRecord" disabled>Mulai rekam</button>
+    <button id="btnExport" disabled>Unduh rekaman</button>
+  </div>
+
+  <section class="rings">
+    <div class="card rc">
+      <svg viewBox="0 0 140 140"><circle class="trk" cx="70" cy="70" r="60"/><circle class="arc" id="arcS" cx="70" cy="70" r="60" transform="rotate(-90 70 70)" stroke="#ff8f6b"/></svg>
+      <div class="rv"><b id="strainV">0.0</b><small>dari 21</small></div>
+      <p>Strain</p><span id="strainTag">Belum ada data</span>
+    </div>
+    <div class="card rc">
+      <svg viewBox="0 0 140 140"><circle class="trk" cx="70" cy="70" r="60"/><circle class="arc" id="arcR" cx="70" cy="70" r="60" transform="rotate(-90 70 70)" stroke="#9be37a"/></svg>
+      <div class="rv"><b id="recV">0%</b><small>postur aman</small></div>
+      <p>Recovery</p><span id="recTag">Menunggu sesi</span>
+    </div>
+    <div class="card reps">
+      <b id="evCount">0</b>
+      <div><p style="margin:0;font:700 1.05rem var(--disp)">Repetisi ekstrem</p><span class="mute" id="evRate" style="font-size:.78rem">0.0 per menit</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="panel-h"><h2>Sudut sekarang</h2><span class="mute" style="font-size:.8rem">Garis merah = batas waspada</span></div>
+    <div id="axes"></div>
+  </section>
+
+  <section class="card">
+    <div class="panel-h">
+      <h2>Waktu per zona</h2>
+      <button id="btnExportStat" class="sm">Unduh rekap CSV</button>
+    </div>
+    <div class="zr"><span>Aman</span><div class="zb"><i id="bSafe" style="background:var(--safe);width:0"></i></div><b id="tSafe">0 dtk</b><span class="mute" id="pSafe">0%</span></div>
+    <div class="zr"><span>Waspada</span><div class="zb"><i id="bWarn" style="background:var(--warn);width:0"></i></div><b id="tWarn">0 dtk</b><span class="mute" id="pWarn">0%</span></div>
+    <div class="zr"><span>Risiko strain</span><div class="zb"><i id="bHigh" style="background:var(--high);width:0"></i></div><b id="tHigh">0 dtk</b><span class="mute" id="pHigh">0%</span></div>
+    <div class="meta"><span id="statDur">Total sesi: 0 dtk</span><span id="statSaved">Menunggu data dari sleeve</span></div>
+  </section>
+
+  <section class="card">
+    <div class="panel-h">
+      <h2>Grafik 6 detik terakhir</h2>
+      <div class="legend">
+        <span><i style="background:var(--warn)"></i>Fleksi</span>
+        <span><i style="background:var(--safe)"></i>Deviasi</span>
+        <span><i style="background:var(--pink)"></i>Twist</span>
+        <button id="btnClear" class="sm">Bersihkan</button>
+      </div>
+    </div>
+    <canvas id="angleChart"></canvas>
+  </section>
+
+  <section class="card">
+    <div class="panel-h">
+      <h2>Tangan menggenggam (kanan)</h2>
+      <div class="legend"><span>Geser untuk memutar kamera</span>
+        <button id="btnToggle3d" class="sm">Jeda 3D</button>
+        <button id="btnResetCam" class="sm">Reset kamera</button></div>
+    </div>
+    <canvas id="wrist3d"></canvas>
+  </section>
+
+  <div class="rec-bar"><div id="recInfo">Rekaman: siaga (0 sampel)</div><div id="postureInfo">Postur: netral</div></div>
+</div>
+
+<script>
+const SERVICE_UUID='4fafc201-1fb5-459e-8fcc-c5c9c331914b';
+const CHAR_DATA='beb5483e-36e1-4688-b7f5-ea07361b26a8';
+const CHAR_CMD ='beb5483e-36e1-4688-b7f5-ea07361b26a9';
+const STORAGE_KEY='wristsleeve_last_stat';
+const MAX_POINTS=200, RECONNECT_MS=2500;
+const AXES=[
+  {k:'flex', name:'Fleksi / ekstensi',      range:90, warn:35, col:'#f2c14e'},
+  {k:'dev',  name:'Deviasi radial / ulnar', range:45, warn:20, col:'#9be37a'},
+  {k:'twist',name:'Twist (cek 2-DOF)',      range:45, warn:20, col:'#ff9fb0'}
+];
+const $=id=>document.getElementById(id);
+const btnConnect=$('btnConnect'),btnTare=$('btnTare'),btnCal=$('btnCal'),btnRecord=$('btnRecord'),btnExport=$('btnExport');
+const canvas=$('angleChart'),ctx=canvas.getContext('2d'),canvas3d=$('wrist3d'),ctx3d=canvas3d.getContext('2d');
+
+let bleDevice=null,cmdChar=null,isSleeping=false,manualDisconnect=false,isReconnecting=false,reconnectTimer=null;
+let history={flex:[],dev:[],twist:[]},current={flex:0,dev:0,twist:0,warn:false};
+let lastStat=null,lastSaveMs=0,renderQueued=false,enable3d=true;
+let isRecording=false,recStartMs=0,recordedRows=[];
+let camYaw=-0.52,camPitch=0.42,dragging=false,lastPtr={x:0,y:0};
+
+// ---------- util ----------
+function setStatus(t,cls=''){$('statusText').textContent=t;$('status').className='pill'+(cls?' '+cls:'');}
+function fmtDur(s){if(s<60)return s+' dtk';const m=Math.floor(s/60);if(m<60)return m+'m '+(s%60)+'d';return Math.floor(m/60)+'j '+(m%60)+'m';}
+function emptyStat(){return{zone:0,sSafe:0,sWarn:0,sHigh:0,events:0,score:0,pF:0,pD:0,pT:0,savedAt:new Date().toLocaleTimeString('id-ID')};}
+function setRing(id,frac,color){const a=$(id);a.style.strokeDashoffset=377*(1-Math.max(0,Math.min(1,frac)));if(color)a.style.stroke=color;}
+
+// ---------- baris sudut ----------
+$('axes').innerHTML=AXES.map(a=>{
+  const t=a.warn/a.range*50;
+  return `<div class="ax"><div class="axh"><span>${a.name}</span><b id="v_${a.k}">0.0°</b></div>
+  <div class="bi"><i class="tk" style="left:${50-t}%"></i><i class="tk" style="left:${50+t}%"></i><i class="fill" id="f_${a.k}"></i></div>
+  <div class="axs">Puncak sesi: <span id="p_${a.k}">0.0°</span></div></div>`;
+}).join('');
+
+function setAxis(a){
+  const v=current[a.k];
+  $('v_'+a.k).textContent=v.toFixed(1)+'°';
+  const f=$('f_'+a.k),w=Math.min(Math.abs(v)/a.range,1)*50;
+  f.style.width=w+'%'; f.style.left=(v<0?50-w:50)+'%';
+  f.style.background=Math.abs(v)>=a.warn?'#ff6b57':a.col;
+}
+
+// ---------- rekap stress ----------
+function renderStress(st,fromCache=false){
+  if(!st)return; lastStat=st;
+  const total=st.sSafe+st.sWarn+st.sHigh;
+  const pct=v=>total>0?Math.round(v/total*100):0;
+  const ps=pct(st.sSafe),pw=pct(st.sWarn),ph=total>0?Math.max(0,100-ps-pw):0;
+
+  $('strainV').textContent=(st.score*0.21).toFixed(1);
+  setRing('arcS',st.score/100);
+  $('strainTag').textContent=total===0?'Belum ada data':st.score<30?'Ringan':st.score<65?'Sedang':'Tinggi';
+  $('recV').textContent=ps+'%';
+  setRing('arcR',total>0?ps/100:0,ps>=67?'#9be37a':ps>=34?'#f2c14e':'#ff6b57');
+  $('recTag').textContent=total===0?'Menunggu sesi':ps>=67?'Pulih baik':ps>=34?'Cukup':'Perlu istirahat';
+
+  $('bSafe').style.width=ps+'%';$('bWarn').style.width=pw+'%';$('bHigh').style.width=ph+'%';
+  $('tSafe').textContent=fmtDur(st.sSafe);$('pSafe').textContent=ps+'%';
+  $('tWarn').textContent=fmtDur(st.sWarn);$('pWarn').textContent=pw+'%';
+  $('tHigh').textContent=fmtDur(st.sHigh);$('pHigh').textContent=ph+'%';
+
+  $('evCount').textContent=st.events;
+  $('evRate').textContent=(total>=10?(st.events*60/total).toFixed(1):'0.0')+' per menit';
+  $('p_flex').textContent=st.pF.toFixed(1)+'°';$('p_dev').textContent=st.pD.toFixed(1)+'°';$('p_twist').textContent=st.pT.toFixed(1)+'°';
+  $('statDur').textContent='Total sesi: '+fmtDur(total);
+  $('statSaved').textContent=(fromCache?'Dipulihkan dari browser • ':'Tersimpan otomatis • ')+st.savedAt;
+}
+function loadSavedStat(){try{const r=localStorage.getItem(STORAGE_KEY);if(r)renderStress(JSON.parse(r),true);}catch(_){}}
+function saveStat(st,force=false){
+  const n=Date.now(); if(!force&&n-lastSaveMs<5000)return; lastSaveMs=n;
+  try{localStorage.setItem(STORAGE_KEY,JSON.stringify(st));}catch(_){}
+}
+window.addEventListener('beforeunload',()=>{if(lastStat)saveStat(lastStat,true);});
+
+// ---------- tombol ----------
+$('btnResetStat').addEventListener('click',()=>{
+  if(cmdChar)sendCommand('RST','Beban direset di sleeve & browser'); else setStatus('Beban direset di browser');
+  const st=emptyStat();saveStat(st,true);renderStress(st);
+});
+$('btnExportStat').addEventListener('click',()=>{
+  if(!lastStat)return; const s=lastStat,total=s.sSafe+s.sWarn+s.sHigh;
+  downloadCSV(['saved_at,total_s,safe_s,warn_s,high_s,high_events,strain_pct,peak_flex,peak_dev,peak_twist',
+    `"${s.savedAt}",${total},${s.sSafe},${s.sWarn},${s.sHigh},${s.events},${s.score.toFixed(1)},${s.pF.toFixed(1)},${s.pD.toFixed(1)},${s.pT.toFixed(1)}`].join('\n'),'wrist_rekap');
+});
+function downloadCSV(content,prefix){
+  const url=URL.createObjectURL(new Blob([content],{type:'text/csv;charset=utf-8;'}));
+  const d=new Date(),p=n=>String(n).padStart(2,'0'),a=document.createElement('a');
+  a.href=url;a.download=`${prefix}_${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.csv`;
+  a.click();URL.revokeObjectURL(url);
+}
+
+// ---------- BLE ----------
+function updateConnectButton(mode){
+  btnConnect.classList.remove('off');
+  btnTare.disabled=btnCal.disabled=btnRecord.disabled=mode!=='connected';
+  if(mode==='connected'){btnConnect.textContent='Putuskan';btnConnect.classList.add('off');}
+  else if(mode==='reconnecting'){btnConnect.textContent='Stop sambung ulang';btnConnect.classList.add('off');}
+  else btnConnect.textContent='Hubungkan sleeve';
+}
+function stopAutoReconnect(){isReconnecting=false;if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}}
+
+async function connectGatt(isRetry=false){
+  if(!bleDevice)return;
+  const server=await bleDevice.gatt.connect();
+  const service=await server.getPrimaryService(SERVICE_UUID);
+  const dataChar=await service.getCharacteristic(CHAR_DATA);
+  cmdChar=await service.getCharacteristic(CHAR_CMD);
+  dataChar.removeEventListener('characteristicvaluechanged',handleNotification);
+  dataChar.addEventListener('characteristicvaluechanged',handleNotification);
+  await dataChar.startNotifications();
+  stopAutoReconnect();isSleeping=false;
+  updateConnectButton('connected');
+  setStatus(isRetry?'Tersambung ulang otomatis':'Tersambung','connected');
+}
+function onDisconnected(){
+  cmdChar=null;
+  if(lastStat)saveStat(lastStat,true);
+  if(isRecording)stopRecording();
+  if(manualDisconnect||!bleDevice){updateConnectButton('idle');setStatus('Terputus, rekap tersimpan');return;}
+  isReconnecting=true;updateConnectButton('reconnecting');
+  setStatus(isSleeping?'Tidur: menunggu lipatan dibuka':'Terputus: mencoba menyambung ulang','sleeping');
+  scheduleReconnect();
+}
+function scheduleReconnect(){
+  if(!isReconnecting||manualDisconnect||!bleDevice)return;
+  reconnectTimer=setTimeout(async()=>{
+    if(!isReconnecting||manualDisconnect||!bleDevice)return;
+    try{await connectGatt(true);}catch(_){scheduleReconnect();}
+  },RECONNECT_MS);
+}
+btnConnect.addEventListener('click',async()=>{
+  if(bleDevice&&bleDevice.gatt.connected){
+    manualDisconnect=true;stopAutoReconnect();bleDevice.gatt.disconnect();
+    bleDevice.removeEventListener('gattserverdisconnected',onDisconnected);
+    bleDevice=null;updateConnectButton('idle');setStatus('Terputus (manual)');return;
+  }
+  if(isReconnecting){
+    manualDisconnect=true;stopAutoReconnect();
+    if(bleDevice){bleDevice.removeEventListener('gattserverdisconnected',onDisconnected);bleDevice=null;}
+    updateConnectButton('idle');setStatus('Sambung ulang dibatalkan');return;
+  }
+  try{
+    manualDisconnect=false;isSleeping=false;setStatus('Mencari WristMonitor_C3...');
+    bleDevice=await navigator.bluetooth.requestDevice({filters:[{name:'WristMonitor_C3'}],optionalServices:[SERVICE_UUID]});
+    bleDevice.addEventListener('gattserverdisconnected',onDisconnected);
+    setStatus('Menghubungkan...');await connectGatt(false);
+  }catch(err){bleDevice=null;updateConnectButton('idle');setStatus('Gagal: '+err.message,'error');}
+});
+
+function handleNotification(e){
+  const dv=e.target.value;
+  if(dv.byteLength===7&&dv.getUint8(0)===0xFD){
+    applyAngles(dv.getInt16(1,true)/10,dv.getInt16(3,true)/10,dv.getInt16(5,true)/10);return;
+  }
+  if(dv.byteLength===18&&dv.getUint8(0)===0xFE){
+    const st={zone:dv.getUint8(1),sSafe:dv.getUint16(2,true),sWarn:dv.getUint16(4,true),sHigh:dv.getUint16(6,true),
+      events:dv.getUint16(8,true),score:dv.getUint16(10,true)/10,pF:dv.getInt16(12,true)/10,pD:dv.getInt16(14,true)/10,
+      pT:dv.getInt16(16,true)/10,savedAt:new Date().toLocaleTimeString('id-ID')};
+    saveStat(st,false);renderStress(st);return;
+  }
+  const text=new TextDecoder().decode(dv).trim();
+  if(text==='CAL_START'){setStatus('Kalibrasi: tahan diam 2 detik','calibrating');btnTare.disabled=btnCal.disabled=true;return;}
+  if(text==='CAL_DONE'){setStatus('Kalibrasi selesai, beban direset','connected');btnTare.disabled=btnCal.disabled=false;
+    const st=emptyStat();saveStat(st,true);renderStress(st);return;}
+  if(text==='SLEEP'){isSleeping=true;if(lastStat)saveStat(lastStat,true);setStatus('Sleeve tidur: rekap tersimpan, menunggu dibuka','sleeping');return;}
+}
+async function sendCommand(cmd,msg){
+  if(!cmdChar)return;
+  try{await cmdChar.writeValue(new TextEncoder().encode(cmd));setStatus(msg,'connected');}
+  catch(err){setStatus('Gagal kirim perintah: '+err.message,'error');}
+}
+btnTare.addEventListener('click',()=>sendCommand('TARE','Titik nol diperbarui'));
+btnCal.addEventListener('click',()=>sendCommand('CAL','Mengirim perintah kalibrasi...'));
+
+// ---------- sudut masuk: hanya simpan data, gambar sekali per frame ----------
+function applyAngles(flex,dev,twist){
+  current.flex=flex;current.dev=dev;current.twist=twist;
+  current.warn=Math.abs(flex)>=35||Math.abs(dev)>=20||Math.abs(twist)>=20;
+
+  history.flex.push(flex);history.dev.push(dev);history.twist.push(twist);
+  if(history.flex.length>MAX_POINTS){history.flex.shift();history.dev.shift();history.twist.shift();}
+
+  if(isRecording){
+    const el=((Date.now()-recStartMs)/1000).toFixed(2);
+    recordedRows.push([new Date().toISOString(),el,flex.toFixed(1),dev.toFixed(1),twist.toFixed(1)]);
+    if(recordedRows.length%10===0)$('recInfo').innerHTML=`<span class="rec-active">● Merekam:</span> ${recordedRows.length} sampel (${el} dtk)`;
+  }
+  if(!renderQueued){renderQueued=true;requestAnimationFrame(render);}
+}
+function render(){
+  renderQueued=false;
+  if(document.hidden)return;
+  AXES.forEach(setAxis);
+  $('postureInfo').textContent=current.warn?'Postur: tekukan tinggi, waspada strain':'Postur: netral';
+  $('postureInfo').style.color=current.warn?'#ff6b57':'#9be37a';
+  drawChart();
+  if(enable3d)draw3D();
+}
+
+// ---------- rekam ----------
+function stopRecording(){
+  isRecording=false;btnRecord.textContent='Mulai rekam';btnRecord.classList.remove('rec');
+  btnExport.disabled=recordedRows.length===0;
+  $('recInfo').textContent=`Rekaman selesai: ${recordedRows.length} sampel siap diunduh`;
+}
+btnRecord.addEventListener('click',()=>{
+  if(!isRecording){
+    recordedRows=[];recStartMs=Date.now();isRecording=true;
+    btnRecord.textContent='Stop rekam';btnRecord.classList.add('rec');btnExport.disabled=true;
+    $('recInfo').innerHTML='<span class="rec-active">● Merekam:</span> 0 sampel (0.00 dtk)';
+  }else stopRecording();
+});
+btnExport.addEventListener('click',()=>{
+  if(!recordedRows.length)return;
+  downloadCSV('timestamp_iso,elapsed_s,flexion_deg,deviation_deg,twist_deg\n'+recordedRows.map(r=>r.join(',')).join('\n'),'wrist_data');
+});
+$('btnClear').addEventListener('click',()=>{history={flex:[],dev:[],twist:[]};drawChart();});
+$('btnToggle3d').addEventListener('click',()=>{
+  enable3d=!enable3d;$('btnToggle3d').textContent=enable3d?'Jeda 3D':'Aktifkan 3D';if(enable3d)draw3D();
+});
+
+// ---------- grafik 2D ----------
+function resizeAll(){
+  const dpr=window.devicePixelRatio||1;
+  [[canvas,ctx],[canvas3d,ctx3d]].forEach(([el,c])=>{
+    const r=el.getBoundingClientRect();el.width=Math.round(r.width*dpr);el.height=Math.round(r.height*dpr);c.setTransform(dpr,0,0,dpr,0,0);
+  });
+  drawChart();draw3D();
+}
+function drawChart(){
+  const w=canvas.clientWidth,h=canvas.clientHeight,pl=38,pr=12,pt=14,pb=14,pw=w-pl-pr,ph=h-pt-pb;
+  ctx.clearRect(0,0,w,h);
+  const yOf=d=>pt+((90-Math.max(-90,Math.min(90,d)))/180)*ph;
+  ctx.font='11px system-ui,sans-serif';ctx.textAlign='right';ctx.textBaseline='middle';
+  ctx.fillStyle='rgba(255,107,87,0.10)';
+  ctx.fillRect(pl,yOf(90),pw,yOf(35)-yOf(90));ctx.fillRect(pl,yOf(-35),pw,yOf(-90)-yOf(-35));
+  [-90,-45,0,45,90].forEach(d=>{
+    const y=yOf(d);ctx.beginPath();ctx.strokeStyle=d===0?'#5f8a7b':'#24584a';ctx.lineWidth=d===0?1.5:1;
+    ctx.moveTo(pl,y);ctx.lineTo(w-pr,y);ctx.stroke();ctx.fillStyle='#8fb0a2';ctx.fillText(d+'°',pl-6,y);
+  });
+  const series=(arr,col)=>{
+    if(arr.length<2)return;ctx.beginPath();ctx.strokeStyle=col;ctx.lineWidth=2;
+    arr.forEach((v,i)=>{const x=pl+i/(MAX_POINTS-1)*pw,y=yOf(v);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();
+  };
+  series(history.flex,'#f2c14e');series(history.dev,'#9be37a');series(history.twist,'#ff9fb0');
+}
+
+// ---------- 3D tangan menggenggam ----------
+function rotHand(p,fd,dd,td){
+  const f=-fd*Math.PI/180,d=dd*Math.PI/180,t=-td*Math.PI/180;
+  const x=p[0],y=p[1],z=p[2];
+  const ct=Math.cos(t),st=Math.sin(t),y1=y*ct-z*st,z1=y*st+z*ct;
+  const cd=Math.cos(d),sd=Math.sin(d),x2=x*cd-y1*sd,y2=x*sd+y1*cd;
+  const cf=Math.cos(f),sf=Math.sin(f);
+  return[x2*cf+z1*sf,y2,-x2*sf+z1*cf];
+}
+function toCamera(p){
+  const cy=Math.cos(camYaw),sy=Math.sin(camYaw),x1=p[0]*cy-p[1]*sy,y1=p[0]*sy+p[1]*cy,z1=p[2];
+  const cp=Math.cos(camPitch),sp=Math.sin(camPitch);
+  return[x1,y1*sp+z1*cp,y1*cp-z1*sp];
+}
+function project(c,w,h){const s=Math.min(w,h)*1.45/(5.4+c[2]);return[w*0.5+c[0]*s,h*0.54-c[1]*s,c[2]];}
+function makeBox(x0,x1,y0,y1,z0,z1,rgb,hand){
+  return{v:[[x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]],
+    faces:[[4,5,6,7],[0,3,2,1],[1,2,6,5],[0,4,7,3],[3,7,6,2],[0,1,5,4]],rgb,hand};
+}
+const shade=(c,f)=>`rgb(${c.map(v=>Math.min(255,Math.round(v*f))).join(',')})`;
+
+function draw3D(){
+  const w=canvas3d.clientWidth,h=canvas3d.clientHeight;ctx3d.clearRect(0,0,w,h);
+  ctx3d.strokeStyle='#1c4a3e';ctx3d.lineWidth=1;
+  for(let i=-2;i<=2;i+=0.5){
+    const a=project(toCamera([i,-2,-0.85]),w,h),b=project(toCamera([i,2,-0.85]),w,h);
+    ctx3d.beginPath();ctx3d.moveTo(a[0],a[1]);ctx3d.lineTo(b[0],b[1]);ctx3d.stroke();
+    const c=project(toCamera([-2,i,-0.85]),w,h),d=project(toCamera([2,i,-0.85]),w,h);
+    ctx3d.beginPath();ctx3d.moveTo(c[0],c[1]);ctx3d.lineTo(d[0],d[1]);ctx3d.stroke();
+  }
+  const joint=current.warn?[255,107,87]:[241,234,215];
+  const boxes=[
+    makeBox(-1.75,-0.15,-0.34,0.34,-0.22,0.22,[70,96,86],false),      // lengan bawah
+    makeBox(-1.15,-0.75,-0.16,0.16,0.22,0.30,[242,193,78],false),     // IMU lengan
+    makeBox(-0.15,0.15,-0.28,0.28,-0.20,0.20,joint,false),            // sendi
+    makeBox(0.15,0.95,-0.38,0.38,-0.12,0.16,[196,186,160],true),      // punggung tangan
+    makeBox(0.42,0.80,-0.16,0.16,0.16,0.24,[155,227,122],true),       // IMU tangan
+    makeBox(0.80,1.10,-0.38,-0.20,-0.30,0.10,[150,140,118],true),     // jari terlipat
+    makeBox(0.80,1.14,-0.18,0.00,-0.32,0.10,[150,140,118],true),
+    makeBox(0.80,1.12,0.02,0.20,-0.30,0.10,[150,140,118],true),
+    makeBox(0.80,1.04,0.22,0.38,-0.26,0.08,[150,140,118],true),
+    makeBox(0.45,0.98,0.39,0.60,-0.14,0.04,[242,193,78],true)         // ibu jari
+  ];
+  const light=[0.4,0.75,-0.52],quads=[];
+  boxes.forEach(b=>{
+    const cv=b.v.map(p=>toCamera(b.hand?rotHand(p,current.flex,current.dev,current.twist):p)),pv=cv.map(c=>project(c,w,h));
+    b.faces.forEach(ix=>{
+      const c0=cv[ix[0]],c1=cv[ix[1]],c2=cv[ix[2]],c3=cv[ix[3]];
+      const ux=c1[0]-c0[0],uy=c1[1]-c0[1],uz=c1[2]-c0[2],vx=c2[0]-c0[0],vy=c2[1]-c0[1],vz=c2[2]-c0[2];
+      const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,nl=Math.hypot(nx,ny,nz)||1;
+      const df=Math.abs((nx*light[0]+ny*light[1]+nz*light[2])/nl);
+      quads.push({pts:ix.map(i=>pv[i]),depth:(c0[2]+c1[2]+c2[2]+c3[2])/4,fill:shade(b.rgb,0.42+0.58*df)});
+    });
+  });
+  quads.sort((a,b)=>b.depth-a.depth);
+  quads.forEach(q=>{
+    ctx3d.beginPath();ctx3d.moveTo(q.pts[0][0],q.pts[0][1]);
+    for(let i=1;i<4;i++)ctx3d.lineTo(q.pts[i][0],q.pts[i][1]);
+    ctx3d.closePath();ctx3d.fillStyle=q.fill;ctx3d.fill();
+    ctx3d.strokeStyle='rgba(10,33,27,0.5)';ctx3d.lineWidth=0.8;ctx3d.stroke();
+  });
+  ctx3d.font='12px system-ui,sans-serif';ctx3d.textAlign='left';ctx3d.textBaseline='top';
+  ctx3d.fillStyle='#f2c14e';ctx3d.fillText('Kuning: IMU lengan (0x68)',12,10);
+  ctx3d.fillStyle='#9be37a';ctx3d.fillText('Hijau: IMU tangan (0x69)',12,27);
+}
+canvas3d.addEventListener('pointerdown',e=>{dragging=true;lastPtr={x:e.clientX,y:e.clientY};canvas3d.setPointerCapture(e.pointerId);});
+canvas3d.addEventListener('pointermove',e=>{
+  if(!dragging)return;
+  camYaw+=(e.clientX-lastPtr.x)*0.01;camPitch=Math.max(-1.2,Math.min(1.2,camPitch+(e.clientY-lastPtr.y)*0.01));
+  lastPtr={x:e.clientX,y:e.clientY};draw3D();
+});
+['pointerup','pointercancel'].forEach(t=>canvas3d.addEventListener(t,()=>{dragging=false;}));
+$('btnResetCam').addEventListener('click',()=>{camYaw=-0.52;camPitch=0.42;draw3D();});
+
+window.addEventListener('resize',resizeAll);
+loadSavedStat();resizeAll();
+</script>
+</body>
+</html>
